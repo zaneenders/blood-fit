@@ -1,0 +1,194 @@
+namespace fit
+
+// Activity profile 21.223. Field triples are number, byte count, FIT base type.
+// All messages use little-endian architecture and uncompressed timestamps.
+priv fn definition(mut b: std.bytes.Bytes, local: u8, message: u16, fields: [u8]) {
+    b.push_byte(64 | local)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_u16_le(message)
+    b.push_byte((fields.len/3).to_u8())
+    b.push_bytes(fields)
+}
+
+priv fn scaled(value: f64, scale: f64) -> Option<u32> {
+    let raw = (value*scale).round()
+    if !raw.is_finite() || value < 0.0 || raw >= 4294967295.0 { return .None }
+    .Some(raw.to_u32())
+}
+
+priv fn measurement(value: f64, missing: f64, scale: f64, offset: f64) -> Option<u32> {
+    if value == missing { return .Some(4294967295) }
+    scaled(value+offset,scale)
+}
+
+priv fn sensor(value: f64, invalid: u32) -> Option<u32> {
+    if value == -1.0 { return .Some(invalid) }
+    if !value.is_finite() || value < 0.0 || value.round() >= invalid.to_f64() { return .None }
+    .Some(value.round().to_u32())
+}
+
+priv fn semicircles(degrees: f64) -> u32 {
+    // +180 and -180 describe the same meridian. INT32_MAX means absent.
+    let raw = (degrees*2147483648.0/180.0).round()
+    if raw == 2147483648.0 { return 0x80000000 }
+    std.num.min(raw,2147483646.0).to_i32().cast_unsigned()
+}
+
+priv fn timer(mut b: std.bytes.Bytes, time: u32, kind: u8) {
+    b.push_byte(1)
+    b.push_u32_le(time)
+    b.push_byte(0)
+    b.push_byte(kind)
+}
+
+priv fn summary(mut b: std.bytes.Bytes, local: u8, event: u8, start: u32, end: u32,
+                elapsed: u32, active: u32, distance: u32, sport: u8) {
+    b.push_byte(local)
+    b.push_u16_le(0)
+    b.push_u32_le(end)
+    b.push_byte(event)
+    b.push_byte(1)
+    b.push_u32_le(start)
+    b.push_u32_le(elapsed)
+    b.push_u32_le(active)
+    b.push_u32_le(distance)
+    b.push_byte(sport)
+}
+
+// Encode a single GPS activity. Missing summary times are derived from the track.
+// Reject invalid measurements before converting to fixed-width FIT fields.
+pub fn encode(activity: Activity) -> Option<Vec<u8>> {
+    let points = activity.points
+    if points.is_empty() || points.len() > 500000 || activity.sport > 255 { return .None }
+    let start = points[0].timestamp
+    let last = points[points.len()-1].timestamp
+    if start == 0 || last < start || last >= 4294967295 { return .None }
+    let duration = if activity.duration == 0.0 { (last-start).to_f64() } else { activity.duration }
+    let .Some(elapsed) = scaled(duration,1000.0) else { return .None }
+    let timer_time = if activity.timer_time == -1.0 { duration } else { activity.timer_time }
+    let .Some(active) = scaled(timer_time,1000.0) else { return .None }
+    let end = std.num.max(last,start+elapsed.to_u64()/1000)
+    if active > elapsed || end >= 4294967295 { return .None }
+    let .Some(distance) = scaled(activity.distance,100.0) else { return .None }
+    let .Some(speed) = scaled(activity.average_speed,1000.0) else { return .None }
+    let .Some(heart) = sensor(activity.average_heart,255) else { return .None }
+    let sport = activity.sport.to_u8()
+    let b = std.bytes.Bytes.with_capacity(256+points.len()*32)
+
+    // File ID: activity, development manufacturer, product, creation time.
+    definition(mut b,0,0,[0,1,0, 1,2,132, 2,2,132, 4,4,134])
+    b.push_byte(0)
+    b.push_byte(4)
+    b.push_u16_le(255)
+    b.push_u16_le(1)
+    b.push_u32_le(start.to_u32())
+
+    definition(mut b,1,21,[253,4,134, 0,1,0, 1,1,0])
+    timer(mut b,start.to_u32(),0)
+
+    // Record: timestamp, coordinates, heart rate, distance, power, enhanced speed/altitude.
+    definition(mut b,2,20,[253,4,134, 0,4,133, 1,4,133, 3,1,2, 5,4,134, 7,2,132, 73,4,134, 78,4,134])
+    let previous = start
+    for p in points {
+        if !p.lat.is_finite() || !p.lon.is_finite() || p.lat.abs() > 90.0 || p.lon.abs() > 180.0 ||
+            p.timestamp < previous || p.timestamp > last { return .None }
+        previous = p.timestamp
+        let .Some(hr) = sensor(p.heart,255) else { return .None }
+        let .Some(power) = sensor(p.power,65535) else { return .None }
+        let .Some(meters) = measurement(p.distance,-1.0,100.0,0.0) else { return .None }
+        let .Some(velocity) = measurement(p.speed,-1.0,1000.0,0.0) else { return .None }
+        let .Some(altitude) = measurement(p.altitude,-10000.0,5.0,500.0) else { return .None }
+        b.push_byte(2)
+        b.push_u32_le(p.timestamp.to_u32())
+        b.push_u32_le(semicircles(p.lat))
+        b.push_u32_le(semicircles(p.lon))
+        b.push_byte(hr.to_u8())
+        b.push_u32_le(meters)
+        b.push_u16_le(power.to_u16())
+        b.push_u32_le(velocity)
+        b.push_u32_le(altitude)
+    }
+    timer(mut b,end.to_u32(),4)
+
+    // One lap and its enclosing session, followed by the activity summary in UTC.
+    definition(mut b,3,19,[254,2,132, 253,4,134, 0,1,0, 1,1,0, 2,4,134,
+        7,4,134, 8,4,134, 9,4,134, 25,1,0])
+    summary(mut b,3,9,start.to_u32(),end.to_u32(),elapsed,active,distance,sport)
+    definition(mut b,4,18,[254,2,132, 253,4,134, 0,1,0, 1,1,0, 2,4,134,
+        7,4,134, 8,4,134, 9,4,134, 5,1,0, 25,2,132, 26,2,132, 16,1,2, 124,4,134])
+    summary(mut b,4,8,start.to_u32(),end.to_u32(),elapsed,active,distance,sport)
+    b.push_u16_le(0)
+    b.push_u16_le(1)
+    b.push_byte(if heart == 0 { 255 } else { heart.to_u8() })
+    b.push_u32_le(if speed == 0 { 4294967295 } else { speed })
+    definition(mut b,5,34,[253,4,134, 0,4,134, 1,2,132, 2,1,0, 3,1,0, 4,1,0, 5,4,134])
+    b.push_byte(5)
+    b.push_u32_le(end.to_u32())
+    b.push_u32_le(active)
+    b.push_u16_le(1)
+    b.push_byte(0)
+    b.push_byte(26)
+    b.push_byte(1)
+    b.push_u32_le(end.to_u32())
+
+    let file = std.bytes.Bytes.with_capacity(b.len()+16)
+    file.push_byte(14)
+    file.push_byte(32)
+    file.push_u16_le(21223)
+    file.push_u32_le(b.len().to_u32())
+    file.push_str(".FIT")
+    let header_crc = crc(file.view_of())
+    file.push_u16_le(header_crc.to_u16())
+    file.push_bytes(b.view_of())
+    let file_crc = crc(file.view_of())
+    file.push_u16_le(file_crc.to_u16())
+    .Some(std.bytes.Bytes.into_vec(move file))
+}
+
+test "activity round trip preserves scaled sensors, missing values and pause time" {
+    let a = Activity {
+        sport: 2, duration: 20.125, timer_time: 16.25, distance: 91.34,
+        average_heart: 132.0, average_speed: 5.621,
+        points: [
+            Point { timestamp: 1000000000, lat: -45.0, lon: 90.0 },
+            Point { timestamp: 1000000020, lat: -44.999, lon: -179.5, heart: 142.0,
+                    speed: 73.124, altitude: -34.2, distance: 91.34, power: 270.0 }
+        ]
+    }
+    let .Some(bytes) = encode(a) else { assert false; return }
+    assert number(bytes,4,4,false).to_u64()+16 == bytes.len()
+    assert crc(bytes[0..14]) == 0 && crc(bytes) == 0
+    let .Some(b) = decode(bytes) else { assert false; return }
+    assert b.points.len() == 2 && b.sport == a.sport
+    assert b.duration == a.duration && b.timer_time == a.timer_time
+    assert b.distance == a.distance && b.average_heart == a.average_heart && b.average_speed == a.average_speed
+    let first = b.points[0]
+    assert first.lat == -45.0 && first.lon == 90.0 && first.heart == -1.0
+    assert first.speed == -1.0 && first.distance == -1.0 && first.power == -1.0 && first.altitude == -10000.0
+    let last = b.points[1]
+    assert (last.lat+44.999).abs() < 0.0000001 && (last.lon+179.5).abs() < 0.0000001
+    assert last.power == 270.0 && last.speed == 73.124 && last.heart == 142.0
+    assert (last.altitude+34.2).abs() < 0.000001 && last.distance == 91.34
+    assert last.timestamp == 1000000020
+    let .Some(again) = encode(b) else { assert false; return }
+    assert bytes == again
+}
+
+test "derive duration and reject invalid or unrepresentable inputs" {
+    assert encode(Activity {}).is_none()
+    let a = Activity { points: [Point { timestamp: 1000000000 },Point { timestamp: 1000000005 }] }
+    let .Some(bytes) = encode(a) else { assert false; return }
+    let .Some(b) = decode(bytes) else { assert false; return }
+    assert b.duration == 5.0 && b.timer_time == 5.0
+    a.points[1].lat = 91.0
+    assert encode(a).is_none()
+    a.points[1].lat = 0.0
+    a.points[1].power = 65535.0
+    assert encode(a).is_none()
+    a.points[1].power = 0.0
+    a.points[1].timestamp = 999999999
+    assert encode(a).is_none()
+    a.points[0].timestamp = 0
+    assert encode(a).is_none()
+}

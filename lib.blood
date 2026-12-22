@@ -17,6 +17,7 @@ pub struct Activity {
     pub points: Vec<Point> = []
     pub sport: u32 = 255
     pub duration: f64 = 0.0
+    pub timer_time: f64 = -1.0
     pub distance: f64 = 0.0
     pub average_heart: f64 = 0.0
     pub average_speed: f64 = 0.0
@@ -140,6 +141,7 @@ pub fn decode(data: [u8], max_points: u64 = 500000) -> Option<Activity> {
                 match id {
                     5 => { if v < 255 { result.sport = v } }
                     7 => { if v != 4294967295 { result.duration = v.to_f64()/1000.0 } }
+                    8 => { if v != 4294967295 { result.timer_time = v.to_f64()/1000.0 } }
                     9 => { if v != 4294967295 { result.distance = v.to_f64()/100.0 } }
                     14 => { if v < 65535 && result.average_speed == 0.0 { result.average_speed = v.to_f64()/1000.0 } }
                     16 => { if v < 255 { result.average_heart = v.to_f64() } }
