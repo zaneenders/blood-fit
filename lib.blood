@@ -1,0 +1,193 @@
+namespace fit
+
+// Times use FIT epoch seconds. Negative measurements represent missing data
+// except for altitude, where -10000 is below the FIT representable range.
+pub struct Point {
+    pub lat: f64 = 0.0
+    pub lon: f64 = 0.0
+    pub timestamp: u64 = 0
+    pub heart: f64 = -1.0
+    pub speed: f64 = -1.0
+    pub altitude: f64 = -10000.0
+    pub distance: f64 = -1.0
+    pub power: f64 = -1.0
+}
+
+pub struct Activity {
+    pub points: Vec<Point> = []
+    pub sport: u32 = 255
+    pub duration: f64 = 0.0
+    pub distance: f64 = 0.0
+    pub average_heart: f64 = 0.0
+    pub average_speed: f64 = 0.0
+}
+
+@derive(Copy)
+struct Definition {
+    fields: u64 = 0
+    count: u64 = 0
+    size: u64 = 0
+    big: bool = false
+    message: u32 = 0
+}
+
+fn number(data: [u8], at: u64, width: u64, big: bool) -> u32 {
+    let value: u32 = 0
+    for i in 0..width {
+        let pos = if big { i } else { width-1-i }
+        value = (value << 8) | data[at + pos].to_u32()
+    }
+    value
+}
+
+fn crc(data: [u8]) -> u32 {
+    let value: u32 = 0
+    for b in data {
+        value = value ^ b.to_u32()
+        for _ in 0..8 {
+            value = (value >> 1) ^ (if (value & 1) == 1 { 40961u32 } else { 0u32 })
+        }
+    }
+    value
+}
+
+fn expand_time(last: u64, header: u8) -> u64 {
+    let offset = (header & 31).to_u64()
+    last - last%32 + offset + (if offset < last%32 { 32u64 } else { 0u64 })
+}
+
+// Decode one complete FIT file. Limit output before allocating on untrusted input.
+pub fn decode(data: [u8], max_points: u64 = 500000) -> Option<Activity> {
+    if data.len < 14 || number(data, 8, 4, true) != 0x2e464954 { return .None }
+    let cursor = data[0].to_u64()
+    let end = cursor + number(data, 4, 4, false).to_u64()
+    if cursor < 12 || cursor == 13 || end + 2 != data.len || (data[1] >> 4) > 2 { return .None }
+    if cursor >= 14 && number(data, cursor-2, 2, false) != 0 && crc(data[0..cursor]) != 0 { return .None }
+    if crc(data) != 0 { return .None }
+
+    let defs: [Definition; 16] = [Definition {}; 16]
+    let result = Activity {}
+    let clock: u64 = 0
+    while cursor < end {
+        let header = data[cursor]
+        cursor += 1
+        let compressed = (header & 128) != 0
+        let local = if compressed { (header >> 5) & 3 } else { header & 15 }
+        if !compressed && (header & 64) != 0 {
+            if cursor + 5 > end || data[cursor+1] > 1 { return .None }
+            let big = data[cursor+1] == 1
+            let message = number(data, cursor+2, 2, big)
+            let count = data[cursor+4].to_u64()
+            cursor += 5
+            let fields = cursor
+            if cursor + 3*count > end { return .None }
+            let size: u64 = 0
+            for _ in 0..count {
+                size += data[cursor+1].to_u64()
+                cursor += 3
+            }
+            if (header & 32) != 0 {
+                if cursor == end { return .None }
+                let extra = data[cursor].to_u64()
+                cursor += 1
+                if cursor + 3*extra > end { return .None }
+                for _ in 0..extra {
+                    size += data[cursor+1].to_u64()
+                    cursor += 3
+                }
+            }
+            defs[local.to_u64()] = Definition { fields, count, size, big, message }
+            continue
+        }
+        let def = defs[local.to_u64()]
+        if def.fields == 0 || cursor + def.size > end { return .None }
+        let offset = cursor
+        cursor += def.size
+        let point = Point {}
+        if compressed {
+            if clock == 0 { return .None }
+            clock = expand_time(clock, header)
+            point.timestamp = clock
+        }
+        let lat: u32 = 2147483647
+        let lon: u32 = 2147483647
+        for i in 0..def.count {
+            let field = def.fields + 3*i
+            let width = data[field+1].to_u64()
+            let pos = offset
+            offset += width
+            if width != 1 && width != 2 && width != 4 { continue }
+            let v = number(data, pos, width, def.big)
+            let id = data[field]
+            if id == 253 && width == 4 && v != 4294967295 {
+                clock = v.to_u64()
+                point.timestamp = clock
+            }
+            if def.message == 20 {
+                match id {
+                    0 => { if width == 4 { lat = v } }
+                    1 => { if width == 4 { lon = v } }
+                    2 => { if width == 2 && v != 65535 && point.altitude == -10000.0 { point.altitude = v.to_f64()/5.0 - 500.0 } }
+                    3 => { if v < 255 { point.heart = v.to_f64() } }
+                    5 => { if width == 4 && v != 4294967295 { point.distance = v.to_f64()/100.0 } }
+                    6 => { if width == 2 && v != 65535 && point.speed < 0.0 { point.speed = v.to_f64()/1000.0 } }
+                    7 => { if width == 2 && v != 65535 { point.power = v.to_f64() } }
+                    73 => { if width == 4 && v != 4294967295 { point.speed = v.to_f64()/1000.0 } }
+                    78 => { if width == 4 && v != 4294967295 { point.altitude = v.to_f64()/5.0 - 500.0 } }
+                    _ => {}
+                }
+            } else if def.message == 18 {
+                match id {
+                    5 => { if v < 255 { result.sport = v } }
+                    7 => { if v != 4294967295 { result.duration = v.to_f64()/1000.0 } }
+                    9 => { if v != 4294967295 { result.distance = v.to_f64()/100.0 } }
+                    14 => { if v < 65535 && result.average_speed == 0.0 { result.average_speed = v.to_f64()/1000.0 } }
+                    16 => { if v < 255 { result.average_heart = v.to_f64() } }
+                    124 => { if v != 4294967295 { result.average_speed = v.to_f64()/1000.0 } }
+                    _ => {}
+                }
+            }
+        }
+        if lat == 2147483647 || lon == 2147483647 { continue }
+        point.lat = lat.cast_signed().to_f64() * 180.0 / 2147483648.0
+        point.lon = lon.cast_signed().to_f64() * 180.0 / 2147483648.0
+        if point.lat < -90.0 || point.lat > 90.0 { continue }
+        if result.points.len() >= max_points { return .None }
+        result.points.push(move point)
+    }
+    .Some(move result)
+}
+
+test "compressed time crosses a 32 second boundary" {
+    assert expand_time(59, 2) == 66
+    assert expand_time(59, 27) == 59
+}
+
+test "big endian GPS records, developer data, local redefinition and timestamp rollover" {
+    let bytes: Vec<u8> = [
+        12,32,0,0,0,0,0,0,46,70,73,84,
+        96,0,1,0,20,3, 253,4,134, 0,4,133, 1,4,133, 1, 5,2,0,
+        0, 0,0,0,63, 32,0,0,0, 192,0,0,0, 1,2,
+        64,0,0,20,0,3, 0,4,133, 1,4,133, 3,1,2,
+        130, 0,0,0,32, 0,0,0,192, 150
+    ]
+    bytes[4] = (bytes.len()-12).to_u8()
+    let check = crc(bytes)
+    bytes.push((check & 255).to_u8())
+    bytes.push((check >> 8).to_u8())
+    let .Some(activity) = decode(bytes) else { assert false; return }
+    assert activity.points.len() == 2
+    assert activity.points[0].lat == 45.0 && activity.points[1].lon == -90.0
+    assert activity.points[1].heart == 150.0 && activity.points[1].timestamp == 66
+    assert decode(bytes, 1).is_none()
+    bytes[30] = 1
+    assert decode(bytes).is_none()
+}
+
+test "reject truncated data even with a valid checksum" {
+    let bytes: Vec<u8> = [12,32,0,0,1,0,0,0,46,70,73,84,64]
+    let check = crc(bytes)
+    bytes.push((check & 255).to_u8())
+    bytes.push((check >> 8).to_u8())
+    assert decode(bytes).is_none()
+}
